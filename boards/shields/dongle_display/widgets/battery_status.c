@@ -159,6 +159,37 @@ ZMK_SUBSCRIPTION(widget_dongle_battery_status, zmk_usb_conn_state_changed);
 #endif /* !IS_ENABLED(CONFIG_ZMK_SPLIT) || IS_ENABLED(CONFIG_ZMK_SPLIT_ROLE_CENTRAL) */
 #endif /* IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY) */
 
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+// Leader indicator: while a leader sequence is pending, the battery percentage of the half that
+// pressed the leader key is shown inverted, so you can see which half BOOT/RESET would act on. A
+// combo fires on the dongle, so then both halves are inverted. Provided by the zmk-leader-key fork.
+int zmk_leader_active_source(void);
+
+static void leader_work_cb(struct k_work *work) {
+    static int shown = -1;
+    int src = zmk_leader_active_source();
+    if (src == shown) {
+        return;
+    }
+    shown = src;
+    for (int i = SOURCE_OFFSET; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET; i++) {
+        bool on = src == UINT8_MAX || (src >= 0 && src + SOURCE_OFFSET == i);
+        lv_obj_t *label = battery_objects[i].label;
+        lv_obj_set_style_bg_opa(label, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(label, on ? lv_color_black() : lv_color_white(), 0);
+    }
+}
+
+static K_WORK_DEFINE(leader_work, leader_work_cb);
+
+// k_timer callbacks run in ISR context: hand the LVGL calls to the display work queue.
+static void leader_timer_cb(struct k_timer *timer) {
+    k_work_submit_to_queue(zmk_display_work_q(), &leader_work);
+}
+
+static K_TIMER_DEFINE(leader_timer, leader_timer_cb, NULL);
+#endif
+
 int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_status *widget, lv_obj_t *parent) {
     widget->obj = lv_obj_create(parent);
 
@@ -175,6 +206,10 @@ int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_statu
 
         lv_obj_add_flag(image_canvas, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(battery_label, LV_OBJ_FLAG_HIDDEN);
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+        lv_obj_set_style_bg_color(battery_label, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(battery_label, LV_OPA_TRANSP, 0);
+#endif
         
         battery_objects[i] = (struct battery_object){
             .symbol = image_canvas,
@@ -185,6 +220,9 @@ int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_statu
     sys_slist_append(&widgets, &widget->node);
 
     widget_dongle_battery_status_init();
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+    k_timer_start(&leader_timer, K_MSEC(100), K_MSEC(100));
+#endif
 
     return 0;
 }
