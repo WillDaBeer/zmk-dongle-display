@@ -47,24 +47,29 @@ struct battery_object {
     
 static lv_color_t battery_image_buffer[ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET][BUFFER_SIZE];
 
-static void draw_battery(lv_obj_t *canvas, uint8_t level, bool usb_present) {
-    lv_canvas_fill_bg(canvas, lv_color_black(), LV_OPA_COVER);
+// The screen background is white and drawn elements are black (see custom_status_screen.c); inverted
+// swaps the two.
+static void draw_battery(lv_obj_t *canvas, uint8_t level, bool usb_present, bool inverted) {
+    lv_color_t fg = inverted ? lv_color_white() : lv_color_black();
+    lv_color_t bg = inverted ? lv_color_black() : lv_color_white();
+
+    lv_canvas_fill_bg(canvas, fg, LV_OPA_COVER);
     
     lv_layer_t layer;
     lv_canvas_init_layer(canvas, &layer);
 
     lv_draw_rect_dsc_t rect_fill_dsc;
     lv_draw_rect_dsc_init(&rect_fill_dsc);
-    rect_fill_dsc.bg_color = lv_color_white();
+    rect_fill_dsc.bg_color = bg;
 
     if (usb_present) {
         rect_fill_dsc.bg_opa = LV_OPA_TRANSP;
-        rect_fill_dsc.border_color = lv_color_white();
+        rect_fill_dsc.border_color = bg;
         rect_fill_dsc.border_width = 1;
     }
 
-    lv_canvas_set_px(canvas, 0, 0, lv_color_white(), LV_OPA_COVER);
-    lv_canvas_set_px(canvas, 4, 0, lv_color_white(), LV_OPA_COVER);
+    lv_canvas_set_px(canvas, 0, 0, bg, LV_OPA_COVER);
+    lv_canvas_set_px(canvas, 4, 0, bg, LV_OPA_COVER);
 
     lv_area_t rect_coords;
     bool rect_draw = true;
@@ -90,6 +95,22 @@ static void draw_battery(lv_obj_t *canvas, uint8_t level, bool usb_present) {
     lv_canvas_finish_layer(canvas, &layer);
 }
 
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+// Leader indicator: while a leader sequence is pending, the battery of the half that pressed the
+// leader key is shown inverted, so you can see which half BOOT/RESET would act on. A combo fires on
+// the dongle, so then both halves are inverted. Provided by the zmk-leader-key fork.
+int zmk_leader_active_source(void);
+
+static int leader_source = -1;
+static struct battery_state last_states[ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET];
+
+static bool leader_highlights(int i) {
+    return i >= SOURCE_OFFSET &&
+           (leader_source == UINT8_MAX ||
+            (leader_source >= 0 && leader_source + SOURCE_OFFSET == i));
+}
+#endif
+
 static void set_battery_symbol(lv_obj_t *widget, struct battery_state state) {
     if (state.source >= ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET) {
         return;
@@ -98,14 +119,23 @@ static void set_battery_symbol(lv_obj_t *widget, struct battery_state state) {
     lv_obj_t *symbol = battery_objects[state.source].symbol;
     lv_obj_t *label = battery_objects[state.source].label;
 
-    draw_battery(symbol, state.level, state.usb_present);
+    bool inverted = false;
+#if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
+    last_states[state.source] = state;
+    inverted = leader_highlights(state.source);
+    lv_obj_set_style_bg_opa(label, inverted ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    lv_obj_set_style_text_color(label, inverted ? lv_color_white() : lv_color_black(), 0);
+#endif
+
+    draw_battery(symbol, state.level, state.usb_present, inverted);
     lv_label_set_text_fmt(label, "%4u%% ", state.level);
     
     if (state.level > 0 || state.usb_present) {
-        lv_obj_clear_flag(symbol, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(symbol);
         lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(label);
+        // The label's trailing space overlaps the symbol: keep the symbol above its background.
+        lv_obj_clear_flag(symbol, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(symbol);
     } else {
         lv_obj_add_flag(symbol, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
@@ -160,23 +190,16 @@ ZMK_SUBSCRIPTION(widget_dongle_battery_status, zmk_usb_conn_state_changed);
 #endif /* IS_ENABLED(CONFIG_ZMK_DONGLE_DISPLAY_DONGLE_BATTERY) */
 
 #if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
-// Leader indicator: while a leader sequence is pending, the battery percentage of the half that
-// pressed the leader key is shown inverted, so you can see which half BOOT/RESET would act on. A
-// combo fires on the dongle, so then both halves are inverted. Provided by the zmk-leader-key fork.
-int zmk_leader_active_source(void);
-
 static void leader_work_cb(struct k_work *work) {
-    static int shown = -1;
     int src = zmk_leader_active_source();
-    if (src == shown) {
+    if (src == leader_source) {
         return;
     }
-    shown = src;
+    leader_source = src;
     for (int i = SOURCE_OFFSET; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT + SOURCE_OFFSET; i++) {
-        bool on = src == UINT8_MAX || (src >= 0 && src + SOURCE_OFFSET == i);
-        lv_obj_t *label = battery_objects[i].label;
-        lv_obj_set_style_bg_opa(label, on ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-        lv_obj_set_style_text_color(label, on ? lv_color_black() : lv_color_white(), 0);
+        struct battery_state state = last_states[i];
+        state.source = i;
+        battery_status_update_cb(state);
     }
 }
 
@@ -207,7 +230,7 @@ int zmk_widget_dongle_battery_status_init(struct zmk_widget_dongle_battery_statu
         lv_obj_add_flag(image_canvas, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(battery_label, LV_OBJ_FLAG_HIDDEN);
 #if IS_ENABLED(CONFIG_ZMK_BEHAVIOR_LEADER_KEY)
-        lv_obj_set_style_bg_color(battery_label, lv_color_white(), 0);
+        lv_obj_set_style_bg_color(battery_label, lv_color_black(), 0);
         lv_obj_set_style_bg_opa(battery_label, LV_OPA_TRANSP, 0);
 #endif
         
